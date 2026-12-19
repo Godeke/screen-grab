@@ -13,6 +13,7 @@ pub struct CanvasInteractionState {
     pub last_drag_img_pos: Option<[f32; 2]>,
     pub crop_rect: Option<([f32; 2], [f32; 2])>,
     pub editing_text_id: Option<u64>,
+    pub text_edit_snapshot_taken: bool,
 }
 
 impl Default for CanvasInteractionState {
@@ -28,6 +29,7 @@ impl Default for CanvasInteractionState {
             last_drag_img_pos: None,
             crop_rect: None,
             editing_text_id: None,
+            text_edit_snapshot_taken: false,
         }
     }
 }
@@ -257,10 +259,19 @@ pub fn show_editor_canvas(
 
     // Inline floating text editor when editing a Text annotation
     if let Some(edit_id) = state.editing_text_id {
+        let pre_snapshot = if !state.text_edit_snapshot_taken {
+            Some(doc.snapshot())
+        } else {
+            None
+        };
+        let mut text_edited = false;
+        let mut close_editor = false;
+        let mut found = false;
+
         if let Some(ann) = doc.annotations.iter_mut().find(|a| a.id == edit_id) {
             if let AnnotationKind::Text { pos, text, .. } = &mut ann.kind {
+                found = true;
                 let screen_pos = to_screen(*pos);
-                let mut close_editor = false;
                 egui::Area::new(egui::Id::new("inline_text_annotation_editor"))
                     .fixed_pos(screen_pos + Vec2::new(0.0, 28.0))
                     .order(egui::Order::Foreground)
@@ -276,8 +287,7 @@ pub fn show_editor_canvas(
                                         .hint_text("Type annotation text…"),
                                 );
                                 if resp.changed() {
-                                    doc.dirty = true;
-                                    out.annotations_changed = true;
+                                    text_edited = true;
                                 }
                                 ui.horizontal(|ui| {
                                     if ui.button("Done").clicked()
@@ -288,12 +298,20 @@ pub fn show_editor_canvas(
                                 });
                             });
                     });
-                if close_editor {
-                    state.editing_text_id = None;
-                }
             }
-        } else {
+        }
+
+        if text_edited {
+            if let Some(snap) = pre_snapshot {
+                doc.push_custom_undo_snapshot(snap);
+                state.text_edit_snapshot_taken = true;
+            }
+            doc.dirty = true;
+            out.annotations_changed = true;
+        }
+        if !found || close_editor {
             state.editing_text_id = None;
+            state.text_edit_snapshot_taken = false;
         }
     }
 
@@ -355,8 +373,10 @@ fn handle_canvas_pointer(
                             .iter()
                             .any(|a| a.id == id && matches!(a.kind, AnnotationKind::Text { .. }));
                         state.editing_text_id = if is_text { Some(id) } else { None };
+                        state.text_edit_snapshot_taken = false;
                     } else {
                         state.editing_text_id = None;
+                        state.text_edit_snapshot_taken = false;
                     }
                 }
                 EditorTool::Text => {
@@ -371,6 +391,7 @@ fn handle_canvas_pointer(
                         },
                     );
                     state.editing_text_id = Some(id);
+                    state.text_edit_snapshot_taken = false;
                     out.annotations_changed = true;
                 }
                 EditorTool::StepBadge => {

@@ -1,19 +1,25 @@
 pub mod canvas;
 pub mod library_view;
 
-use crate::capture::{CaptureOutcome, run_capture_session, screen::copy_rgba_to_clipboard};
-use crate::editor::{EditorDocument, EditorTool};
+use crate::capture::{
+    CaptureOutcome, run_capture_session,
+    screen::{copy_rgba_to_clipboard, virtual_screen_rect},
+};
+use crate::editor::{DocumentHistory, EditorDocument, EditorTool};
 use crate::library::CaptureLibrary;
 use crate::model::{AppSettings, CaptureMode, RgbaColor};
-use crate::platform::{HotkeyStatus, PlatformEvent, spawn_platform_listener};
+use crate::platform::{
+    HotkeyStatus, PlatformEvent, spawn_platform_listener, wait_for_dwm_compose,
+};
 use crate::ui::canvas::{CanvasInteractionState, ToolStyle, show_editor_canvas};
 use crate::ui::library_view::{
     LibraryAction, ThumbnailCache, show_library_grid, show_recent_tray,
 };
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use egui::{Color32, ColorImage, RichText, TextureHandle, TextureOptions, ViewportCommand};
+use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActiveTab {
@@ -22,11 +28,19 @@ enum ActiveTab {
     Settings,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct StashedWindowPos {
+    outer_pos: egui::Pos2,
+    was_maximized: bool,
+}
+
 pub struct ScreenGrabApp {
     settings: AppSettings,
     library: CaptureLibrary,
     doc: Option<EditorDocument>,
     doc_texture: Option<TextureHandle>,
+    /// Preserves per-capture Undo/Redo history across tab/capture switches for the entire app session.
+    session_histories: HashMap<String, DocumentHistory>,
     thumbs: ThumbnailCache,
 
     active_tab: ActiveTab,
@@ -34,6 +48,8 @@ pub struct ScreenGrabApp {
     tool: EditorTool,
     style: ToolStyle,
     canvas_state: CanvasInteractionState,
+    stroke_slider_snapshot_taken: bool,
+    color_picker_snapshot_taken: bool,
 
     // Library filters
     library_search: String,
@@ -44,7 +60,7 @@ pub struct ScreenGrabApp {
     capture_tx: Sender<CaptureOutcome>,
     capture_rx: Receiver<CaptureOutcome>,
     capture_in_progress: bool,
-    pending_capture: Option<(CaptureMode, u32, Instant)>,
+    stashed_window: Option<StashedWindowPos>,
     hotkey_status: HotkeyStatus,
 
     // UI feedback
@@ -76,19 +92,22 @@ impl ScreenGrabApp {
             library,
             doc: None,
             doc_texture: None,
+            session_histories: HashMap::new(),
             thumbs: ThumbnailCache::default(),
             active_tab: ActiveTab::Editor,
             capture_mode,
             tool: EditorTool::Arrow,
             style: ToolStyle::default(),
             canvas_state: CanvasInteractionState::default(),
+            stroke_slider_snapshot_taken: false,
+            color_picker_snapshot_taken: false,
             library_search: String::new(),
             library_mode_filter: None,
             platform_rx,
             capture_tx,
             capture_rx,
             capture_in_progress: false,
-            pending_capture: None,
+            stashed_window: None,
             hotkey_status,
             status_message: "Ready • Press Ctrl+Shift+X (or PrintScreen) to capture".to_string(),
             status_time: Instant::now(),
@@ -108,18 +127,56 @@ impl ScreenGrabApp {
     }
 
     fn start_capture(&mut self, ctx: &egui::Context, mode: CaptureMode, override_delay: Option<u32>) {
-        if self.capture_in_progress || self.pending_capture.is_some() {
+        if self.capture_in_progress {
             return;
         }
         let delay = override_delay.unwrap_or(self.settings.delay_seconds);
-        if self.settings.hide_editor_on_capture {
-            ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
-            // Give DWM ~140ms to finish minimizing the editor before freezing the desktop
-            self.pending_capture = Some((mode, delay, Instant::now() + Duration::from_millis(140)));
-            ctx.request_repaint_after(Duration::from_millis(150));
-        } else {
-            self.spawn_capture_worker(ctx, mode, delay);
+
+        // Temporarily exclude editor from DWM screen capture during the session
+        // (reset immediately when capture finishes so taskbar previews stay crisp).
+        ctx.send_viewport_cmd(ViewportCommand::ContentProtected(true));
+
+        let is_minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        if self.settings.hide_editor_on_capture && !is_minimized {
+            let was_maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+            let mut outer_pos = ctx
+                .input(|i| i.viewport().outer_rect.map(|r| r.min))
+                .unwrap_or(egui::pos2(120.0, 120.0));
+            if was_maximized {
+                // Keep restored anchor strictly inside the same monitor before re-maximizing
+                outer_pos += egui::vec2(24.0, 24.0);
+            }
+            self.stashed_window = Some(StashedWindowPos {
+                outer_pos,
+                was_maximized,
+            });
+
+            // Move off-screen cleanly through winit (zero animation, keeps WM_PAINT & OpenGL healthy!)
+            let vrect = virtual_screen_rect();
+            let ppp = ctx.pixels_per_point().max(1.0);
+            let offscreen = egui::pos2(
+                (vrect.x - 3200) as f32 / ppp,
+                (vrect.y - 3200) as f32 / ppp,
+            );
+            if was_maximized {
+                ctx.send_viewport_cmd(ViewportCommand::Maximized(false));
+            }
+            ctx.send_viewport_cmd(ViewportCommand::OuterPosition(offscreen));
         }
+
+        self.spawn_capture_worker(ctx, mode, delay);
+    }
+
+    fn restore_editor_window(&mut self, ctx: &egui::Context) {
+        ctx.send_viewport_cmd(ViewportCommand::ContentProtected(false));
+        if let Some(stashed) = self.stashed_window.take() {
+            ctx.send_viewport_cmd(ViewportCommand::OuterPosition(stashed.outer_pos));
+            if stashed.was_maximized {
+                ctx.send_viewport_cmd(ViewportCommand::Maximized(true));
+            }
+        }
+        ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(ViewportCommand::Focus);
     }
 
     fn spawn_capture_worker(&mut self, ctx: &egui::Context, mode: CaptureMode, delay: u32) {
@@ -131,6 +188,7 @@ impl ScreenGrabApp {
         std::thread::Builder::new()
             .name("screen-grab-capture-worker".to_string())
             .spawn(move || {
+                wait_for_dwm_compose();
                 let outcome = run_capture_session(mode, delay, &settings);
                 let _ = tx.send(outcome);
                 ctx_clone.request_repaint();
@@ -139,16 +197,6 @@ impl ScreenGrabApp {
     }
 
     fn poll_events(&mut self, ctx: &egui::Context) {
-        // Fire deferred capture once minimize animation finishes
-        if let Some((mode, delay, fire_at)) = self.pending_capture {
-            if Instant::now() >= fire_at {
-                self.pending_capture = None;
-                self.spawn_capture_worker(ctx, mode, delay);
-            } else {
-                ctx.request_repaint_after(Duration::from_millis(25));
-            }
-        }
-
         // Handle tray & global hotkey events
         while let Ok(ev) = self.platform_rx.try_recv() {
             match ev {
@@ -159,8 +207,7 @@ impl ScreenGrabApp {
                     self.start_capture(ctx, mode, override_delay);
                 }
                 PlatformEvent::ShowEditor => {
-                    ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
-                    ctx.send_viewport_cmd(ViewportCommand::Focus);
+                    self.restore_editor_window(ctx);
                 }
                 PlatformEvent::Quit => {
                     ctx.send_viewport_cmd(ViewportCommand::Close);
@@ -187,6 +234,7 @@ impl ScreenGrabApp {
                         .save_new_capture(&cap.image, cap.mode, cap.source_title.clone())
                     {
                         Ok(entry) => {
+                            self.stash_current_doc_history();
                             let id = entry.meta.id.clone();
                             self.doc = Some(EditorDocument::new(
                                 id.clone(),
@@ -206,33 +254,52 @@ impl ScreenGrabApp {
                             self.set_status(format!("Capture succeeded but save failed: {e}"));
                         }
                     }
-                    ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
-                    ctx.send_viewport_cmd(ViewportCommand::Focus);
+                    self.restore_editor_window(ctx);
                 }
                 CaptureOutcome::Cancelled => {
                     self.set_status("Capture cancelled");
-                    ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+                    self.restore_editor_window(ctx);
                 }
                 CaptureOutcome::Error(err) => {
                     self.set_status(format!("Capture error: {err}"));
-                    ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+                    self.restore_editor_window(ctx);
                 }
             }
         }
     }
 
+    fn stash_current_doc_history(&mut self) {
+        self.persist_current_document();
+        if let Some(ref mut old_doc) = self.doc {
+            let hist = old_doc.take_history();
+            if !hist.undo_stack.is_empty() || !hist.redo_stack.is_empty() {
+                self.session_histories
+                    .insert(old_doc.capture_id.clone(), hist);
+            }
+        }
+    }
+
     fn open_library_item(&mut self, id: &str) {
+        if self.doc.as_ref().is_some_and(|d| d.capture_id == id) {
+            self.active_tab = ActiveTab::Editor;
+            return;
+        }
         let Some(entry) = self.library.entries.iter().find(|e| e.meta.id == id).cloned() else {
             return;
         };
+        self.stash_current_doc_history();
         match self.library.load_image(id) {
             Ok(img) => {
-                self.doc = Some(EditorDocument::new(
-                    entry.meta.id,
+                let mut new_doc = EditorDocument::new(
+                    entry.meta.id.clone(),
                     entry.meta.source_title,
                     img,
                     entry.meta.annotations,
-                ));
+                );
+                if let Some(hist) = self.session_histories.remove(&entry.meta.id) {
+                    new_doc.restore_history(hist);
+                }
+                self.doc = Some(new_doc);
                 self.doc_texture = None;
                 self.canvas_state = CanvasInteractionState::default();
                 self.active_tab = ActiveTab::Editor;
@@ -241,9 +308,21 @@ impl ScreenGrabApp {
         }
     }
 
-    fn persist_current_annotations(&mut self) {
+    fn persist_current_document(&mut self) {
         if let Some(ref mut doc) = self.doc {
-            if doc.dirty {
+            if doc.image_dirty {
+                let preview = doc.flattened_image();
+                let id = doc.capture_id.clone();
+                if self
+                    .library
+                    .replace_base_image(&id, &doc.base_image, &doc.annotations, Some(&preview))
+                    .is_ok()
+                {
+                    doc.image_dirty = false;
+                    doc.dirty = false;
+                    self.thumbs.invalidate(&id);
+                }
+            } else if doc.dirty {
                 let preview = doc.flattened_image();
                 let id = doc.capture_id.clone();
                 if self
@@ -254,6 +333,54 @@ impl ScreenGrabApp {
                     doc.dirty = false;
                     self.thumbs.invalidate(&id);
                 }
+            }
+        }
+    }
+
+    fn perform_undo(&mut self) {
+        let res = self.doc.as_mut().and_then(|d| d.undo());
+        if let Some(outcome) = res {
+            self.canvas_state.editing_text_id = None;
+            self.canvas_state.text_edit_snapshot_taken = false;
+            self.canvas_state.crop_rect = None;
+            if outcome.image_changed {
+                self.canvas_state.fit_requested = true;
+            }
+            self.persist_current_document();
+            if outcome.image_changed {
+                if let Some(ref d) = self.doc {
+                    self.set_status(format!(
+                        "Undo crop • Restored {}×{}",
+                        d.base_image.width(),
+                        d.base_image.height()
+                    ));
+                }
+            } else {
+                self.set_status("Undo");
+            }
+        }
+    }
+
+    fn perform_redo(&mut self) {
+        let res = self.doc.as_mut().and_then(|d| d.redo());
+        if let Some(outcome) = res {
+            self.canvas_state.editing_text_id = None;
+            self.canvas_state.text_edit_snapshot_taken = false;
+            self.canvas_state.crop_rect = None;
+            if outcome.image_changed {
+                self.canvas_state.fit_requested = true;
+            }
+            self.persist_current_document();
+            if outcome.image_changed {
+                if let Some(ref d) = self.doc {
+                    self.set_status(format!(
+                        "Redo crop • {}×{}",
+                        d.base_image.width(),
+                        d.base_image.height()
+                    ));
+                }
+            } else {
+                self.set_status("Redo");
             }
         }
     }
@@ -296,7 +423,6 @@ impl ScreenGrabApp {
     fn handle_library_action(&mut self, action: LibraryAction) {
         match action {
             LibraryAction::Open(id) => {
-                self.persist_current_annotations();
                 self.open_library_item(&id);
             }
             LibraryAction::Copy(id) => {
@@ -319,6 +445,7 @@ impl ScreenGrabApp {
             LibraryAction::Delete(id) => {
                 let is_open = self.doc.as_ref().is_some_and(|d| d.capture_id == id);
                 let _ = self.library.delete(&id);
+                self.session_histories.remove(&id);
                 self.thumbs.invalidate(&id);
                 if is_open {
                     self.doc = None;
@@ -338,32 +465,27 @@ impl ScreenGrabApp {
         }
         let typing_text = ctx.wants_keyboard_input();
 
+        let mut do_undo = false;
+        let mut do_redo = false;
+        let mut do_copy = false;
+        let mut do_export = false;
+
         ctx.input(|i| {
             if i.modifiers.ctrl && i.key_pressed(egui::Key::C) && !typing_text {
-                self.copy_current_to_clipboard();
+                do_copy = true;
             }
             if i.modifiers.ctrl && i.key_pressed(egui::Key::S) {
-                self.export_current_as();
+                do_export = true;
             }
             if i.modifiers.ctrl && i.key_pressed(egui::Key::Z) && !typing_text {
                 if i.modifiers.shift {
-                    if let Some(ref mut d) = self.doc {
-                        if d.redo() {
-                            self.set_status("Redo");
-                        }
-                    }
-                } else if let Some(ref mut d) = self.doc {
-                    if d.undo() {
-                        self.set_status("Undo");
-                    }
+                    do_redo = true;
+                } else {
+                    do_undo = true;
                 }
             }
             if i.modifiers.ctrl && i.key_pressed(egui::Key::Y) && !typing_text {
-                if let Some(ref mut d) = self.doc {
-                    if d.redo() {
-                        self.set_status("Redo");
-                    }
-                }
+                do_redo = true;
             }
             if i.modifiers.ctrl && i.key_pressed(egui::Key::Num0) {
                 self.canvas_state.fit_requested = true;
@@ -401,13 +523,27 @@ impl ScreenGrabApp {
                     if let Some(ref mut d) = self.doc {
                         if d.delete_selected() {
                             self.canvas_state.editing_text_id = None;
+                            self.canvas_state.text_edit_snapshot_taken = false;
                         }
                     }
                 }
             }
         });
 
-        self.persist_current_annotations();
+        if do_copy {
+            self.copy_current_to_clipboard();
+        }
+        if do_export {
+            self.export_current_as();
+        }
+        if do_undo {
+            self.perform_undo();
+        }
+        if do_redo {
+            self.perform_redo();
+        }
+
+        self.persist_current_document();
     }
 }
 
@@ -530,23 +666,34 @@ impl eframe::App for ScreenGrabApp {
                             self.export_current_as();
                         }
 
-                        if let Some(ref mut doc) = self.doc {
-                            let can_redo = !doc.redo_stack.is_empty();
-                            let can_undo = !doc.undo_stack.is_empty();
+                        let (can_undo, can_redo) = self
+                            .doc
+                            .as_ref()
+                            .map(|d| (!d.undo_stack.is_empty(), !d.redo_stack.is_empty()))
+                            .unwrap_or((false, false));
+                        let mut trigger_undo = false;
+                        let mut trigger_redo = false;
+                        if has_doc {
                             if ui
                                 .add_enabled(can_redo, egui::Button::new("Redo"))
                                 .on_hover_text("Ctrl+Y")
                                 .clicked()
                             {
-                                doc.redo();
+                                trigger_redo = true;
                             }
                             if ui
                                 .add_enabled(can_undo, egui::Button::new("Undo"))
                                 .on_hover_text("Ctrl+Z")
                                 .clicked()
                             {
-                                doc.undo();
+                                trigger_undo = true;
                             }
+                        }
+                        if trigger_undo {
+                            self.perform_undo();
+                        }
+                        if trigger_redo {
+                            self.perform_redo();
                         }
                     });
                 });
@@ -713,43 +860,50 @@ impl ScreenGrabApp {
                         if resp.clicked() {
                             self.style.color = preset;
                             if let Some(ref mut doc) = self.doc {
-                                if let Some(sel) = doc.selected_mut() {
-                                    sel.color = preset;
-                                    doc.dirty = true;
-                                }
+                                doc.set_selected_color(preset, true);
                             }
+                            self.persist_current_document();
                         }
                     }
 
-                    // Custom RGB color picker
+                    // Custom RGB color picker (one undo snapshot per color-picker edit session)
                     let mut custom_c = self.style.color.to_egui();
-                    if ui.color_edit_button_srgba(&mut custom_c).changed() {
+                    let color_resp = ui.color_edit_button_srgba(&mut custom_c);
+                    if color_resp.changed() {
                         let picked = RgbaColor::from_egui(custom_c);
                         self.style.color = picked;
                         if let Some(ref mut doc) = self.doc {
-                            if let Some(sel) = doc.selected_mut() {
-                                sel.color = picked;
-                                doc.dirty = true;
+                            let push = !self.color_picker_snapshot_taken;
+                            if doc.set_selected_color(picked, push) && push {
+                                self.color_picker_snapshot_taken = true;
                             }
                         }
+                    } else if !color_resp.has_focus() && !ui.ctx().is_pointer_over_area() {
+                        self.color_picker_snapshot_taken = false;
                     }
 
                     ui.separator();
                     ui.label(RichText::new("Size:").size(12.0));
-                    if ui
-                        .add(
-                            egui::Slider::new(&mut self.style.stroke_width, 1.0..=16.0)
-                                .show_value(true)
-                                .fixed_decimals(0),
-                        )
-                        .changed()
-                    {
+                    let slider_resp = ui.add(
+                        egui::Slider::new(&mut self.style.stroke_width, 1.0..=16.0)
+                            .show_value(true)
+                            .fixed_decimals(0),
+                    );
+                    if slider_resp.drag_started() {
+                        self.stroke_slider_snapshot_taken = false;
+                    }
+                    if slider_resp.changed() {
                         if let Some(ref mut doc) = self.doc {
-                            if let Some(sel) = doc.selected_mut() {
-                                sel.stroke_width = self.style.stroke_width;
-                                doc.dirty = true;
+                            let push = !self.stroke_slider_snapshot_taken;
+                            if doc.set_selected_stroke_width(self.style.stroke_width, push) && push
+                            {
+                                self.stroke_slider_snapshot_taken = true;
                             }
                         }
+                    }
+                    if slider_resp.drag_stopped() {
+                        self.stroke_slider_snapshot_taken = false;
+                        self.persist_current_document();
                     }
 
                     if matches!(self.tool, EditorTool::Rect | EditorTool::Ellipse) {
@@ -861,29 +1015,17 @@ impl ScreenGrabApp {
             });
 
         if crop_applied {
-            let mut status_msg = None;
-            if let Some(ref mut doc) = self.doc {
-                let id = doc.capture_id.clone();
-                let preview = doc.flattened_image();
-                let _ = self.library.replace_base_image(
-                    &id,
-                    &doc.base_image,
-                    &doc.annotations,
-                    Some(&preview),
-                );
-                doc.dirty = false;
-                self.thumbs.invalidate(&id);
-                status_msg = Some(format!(
-                    "Cropped to {}×{} • Saved to library",
+            self.persist_current_document();
+            if let Some(ref doc) = self.doc {
+                let msg = format!(
+                    "Cropped to {}×{} • Saved to library (Ctrl+Z to undo)",
                     doc.base_image.width(),
                     doc.base_image.height()
-                ));
-            }
-            if let Some(msg) = status_msg {
+                );
                 self.set_status(msg);
             }
         } else if annotations_changed {
-            self.persist_current_annotations();
+            self.persist_current_document();
         }
     }
 
@@ -906,7 +1048,7 @@ impl ScreenGrabApp {
                     changed |= ui
                         .checkbox(
                             &mut self.settings.hide_editor_on_capture,
-                            "Minimize editor window when starting a capture",
+                            "Hide editor window during capture (editor is always excluded from captures)",
                         )
                         .changed();
                     changed |= ui
