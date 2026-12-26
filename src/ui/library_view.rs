@@ -1,6 +1,8 @@
 use crate::library::CaptureLibrary;
 use crate::model::CaptureMode;
-use egui::{Color32, ColorImage, RichText, Stroke, TextureHandle, TextureOptions, Vec2};
+use crate::ui::icons::{Icon, fluent_toolbar_button};
+use crate::ui::theme::FluentPalette;
+use egui::{ColorImage, RichText, Stroke, TextureHandle, TextureOptions, Vec2};
 use std::collections::HashMap;
 
 pub enum LibraryAction {
@@ -10,16 +12,9 @@ pub enum LibraryAction {
     Delete(String),
 }
 
+#[derive(Default)]
 pub struct ThumbnailCache {
     textures: HashMap<String, TextureHandle>,
-}
-
-impl Default for ThumbnailCache {
-    fn default() -> Self {
-        Self {
-            textures: HashMap::new(),
-        }
-    }
 }
 
 impl ThumbnailCache {
@@ -37,11 +32,8 @@ impl ThumbnailCache {
             if let Some(rgba) = library.load_thumbnail(id) {
                 let size = [rgba.width() as usize, rgba.height() as usize];
                 let color_img = ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
-                let handle = ctx.load_texture(
-                    format!("thumb_{id}"),
-                    color_img,
-                    TextureOptions::LINEAR,
-                );
+                let handle =
+                    ctx.load_texture(format!("thumb_{id}"), color_img, TextureOptions::LINEAR);
                 self.textures.insert(id.to_string(), handle);
             }
         }
@@ -49,12 +41,13 @@ impl ThumbnailCache {
     }
 }
 
-/// Snagit-style bottom horizontal Recent Captures filmstrip tray.
+/// Windows 11 Fluent Recent Captures bottom filmstrip tray.
 pub fn show_recent_tray(
     ui: &mut egui::Ui,
     library: &CaptureLibrary,
     thumbs: &mut ThumbnailCache,
     active_id: Option<&str>,
+    palette: &FluentPalette,
 ) -> Option<LibraryAction> {
     let mut action = None;
 
@@ -62,13 +55,12 @@ pub fn show_recent_tray(
         ui.label(
             RichText::new(format!("Recent Captures ({})", library.entries.len()))
                 .strong()
-                .size(12.5)
-                .color(Color32::from_rgb(190, 198, 212)),
+                .size(13.0)
+                .color(palette.text_primary),
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui
-                .small_button("Open Folder")
-                .on_hover_text("Open auto-saved captures folder in Explorer")
+            if fluent_toolbar_button(ui, palette, Some(Icon::Folder), "Open Folder", true)
+                .on_hover_text("Open auto-saved captures folder in File Explorer")
                 .clicked()
             {
                 library.open_library_folder();
@@ -76,11 +68,14 @@ pub fn show_recent_tray(
         });
     });
 
+    ui.add_space(4.0);
+
     if library.entries.is_empty() {
         ui.centered_and_justified(|ui| {
             ui.label(
                 RichText::new("No captures yet — click Capture or press Ctrl+Shift+X")
-                    .color(Color32::from_rgb(130, 138, 152)),
+                    .size(13.0)
+                    .color(palette.text_secondary),
             );
         });
         return None;
@@ -91,38 +86,47 @@ pub fn show_recent_tray(
         .auto_shrink([false, false])
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.spacing_mut().item_spacing.x = 10.0;
                 for entry in library.entries.iter().take(40) {
                     let is_active = active_id == Some(entry.meta.id.as_str());
                     let border = if is_active {
-                        Stroke::new(2.0_f32, Color32::from_rgb(255, 190, 11))
+                        Stroke::new(2.0_f32, palette.accent)
                     } else {
-                        Stroke::new(1.0_f32, Color32::from_rgb(52, 58, 70))
-                    };
-                    let fill = if is_active {
-                        Color32::from_rgb(38, 42, 52)
-                    } else {
-                        Color32::from_rgb(26, 29, 36)
+                        Stroke::new(1.0_f32, palette.border_subtle)
                     };
 
                     let frame_resp = egui::Frame::NONE
-                        .fill(fill)
+                        .fill(palette.bg_card)
                         .stroke(border)
-                        .corner_radius(6.0)
-                        .inner_margin(4.0)
+                        .corner_radius(8.0)
+                        .inner_margin(6.0)
                         .show(ui, |ui| {
-                            ui.set_width(136.0);
-                            ui.set_height(96.0);
+                            ui.set_width(142.0);
+                            ui.set_height(98.0);
                             ui.vertical_centered(|ui| {
-                                if let Some(tex) =
-                                    thumbs.get_or_load(ui.ctx(), library, &entry.meta.id)
-                                {
-                                    let sz = fit_size(tex.size_vec2(), Vec2::new(128.0, 66.0));
-                                    ui.add(egui::Image::new(tex).fit_to_exact_size(sz));
-                                } else {
-                                    ui.allocate_space(Vec2::new(128.0, 66.0));
-                                }
-                                ui.add_space(2.0);
+                                // Subtle canvas well so light screenshots stay cleanly framed
+                                egui::Frame::NONE
+                                    .fill(palette.bg_canvas)
+                                    .corner_radius(4.0)
+                                    .show(ui, |ui| {
+                                        ui.set_width(136.0);
+                                        ui.set_height(70.0);
+                                        ui.centered_and_justified(|ui| {
+                                            if let Some(tex) = thumbs.get_or_load(
+                                                ui.ctx(),
+                                                library,
+                                                &entry.meta.id,
+                                            ) {
+                                                let sz = fit_size(
+                                                    tex.size_vec2(),
+                                                    Vec2::new(132.0, 66.0),
+                                                );
+                                                ui.add(egui::Image::new(tex).fit_to_exact_size(sz));
+                                            }
+                                        });
+                                    });
+
+                                ui.add_space(4.0);
                                 let time_str = entry.meta.created_at.format("%H:%M:%S").to_string();
                                 let subtitle = format!(
                                     "{} • {}×{}",
@@ -130,8 +134,12 @@ pub fn show_recent_tray(
                                 );
                                 ui.label(
                                     RichText::new(subtitle)
-                                        .size(10.5)
-                                        .color(Color32::from_rgb(175, 182, 196)),
+                                        .size(11.5)
+                                        .color(if is_active {
+                                            palette.text_primary
+                                        } else {
+                                            palette.text_secondary
+                                        }),
                                 );
                             });
                         })
@@ -156,7 +164,7 @@ pub fn show_recent_tray(
                         }
                         ui.separator();
                         if ui
-                            .button(RichText::new("Delete").color(Color32::from_rgb(239, 68, 68)))
+                            .button(RichText::new("Delete").color(palette.danger))
                             .clicked()
                         {
                             action = Some(LibraryAction::Delete(entry.meta.id.clone()));
@@ -178,7 +186,7 @@ pub fn show_recent_tray(
     action
 }
 
-/// Full-page searchable and filterable Capture Library grid view.
+/// Full-page searchable and filterable Windows 11 Fluent Capture Library grid view.
 pub fn show_library_grid(
     ui: &mut egui::Ui,
     library: &CaptureLibrary,
@@ -186,15 +194,22 @@ pub fn show_library_grid(
     search_query: &mut String,
     mode_filter: &mut Option<CaptureMode>,
     active_id: Option<&str>,
+    palette: &FluentPalette,
 ) -> Option<LibraryAction> {
     let mut action = None;
 
+    ui.add_space(4.0);
     ui.horizontal(|ui| {
-        ui.heading("Capture Library");
-        ui.add_space(12.0);
+        ui.label(
+            RichText::new("Capture Library")
+                .size(20.0)
+                .strong()
+                .color(palette.text_primary),
+        );
+        ui.add_space(16.0);
         ui.add(
             egui::TextEdit::singleline(search_query)
-                .desired_width(240.0)
+                .desired_width(250.0)
                 .hint_text("Filter by window title or date…"),
         );
         ui.add_space(8.0);
@@ -218,13 +233,16 @@ pub fn show_library_grid(
             }
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.button("Open Library Folder").clicked() {
+            if fluent_toolbar_button(ui, palette, Some(Icon::Folder), "Open Folder", true).clicked()
+            {
                 library.open_library_folder();
             }
         });
     });
 
+    ui.add_space(4.0);
     ui.separator();
+    ui.add_space(8.0);
 
     let query_lower = search_query.trim().to_lowercase();
     let filtered: Vec<_> = library
@@ -256,70 +274,80 @@ pub fn show_library_grid(
             ui.label(
                 RichText::new("No matching captures in library.")
                     .size(15.0)
-                    .color(Color32::from_rgb(140, 148, 162)),
+                    .color(palette.text_secondary),
             );
         });
         return None;
     }
 
-    let card_w = 248.0;
+    let card_w = 258.0;
     let avail_w = ui.available_width().max(card_w);
-    let cols = ((avail_w / (card_w + 12.0)).floor() as usize).max(1);
+    let cols = ((avail_w / (card_w + 14.0)).floor() as usize).max(1);
 
     egui::ScrollArea::vertical()
         .id_salt("library_grid_scroll")
         .show(ui, |ui| {
             egui::Grid::new("library_cards_grid")
-                .spacing([12.0, 12.0])
+                .spacing([14.0, 14.0])
                 .show(ui, |ui| {
                     for (idx, entry) in filtered.iter().enumerate() {
                         let is_active = active_id == Some(entry.meta.id.as_str());
                         let stroke = if is_active {
-                            Stroke::new(2.0_f32, Color32::from_rgb(255, 190, 11))
+                            Stroke::new(2.0_f32, palette.accent)
                         } else {
-                            Stroke::new(1.0_f32, Color32::from_rgb(50, 56, 68))
+                            Stroke::new(1.0_f32, palette.border_subtle)
                         };
 
                         egui::Frame::NONE
-                            .fill(Color32::from_rgb(26, 30, 38))
+                            .fill(palette.bg_card)
                             .stroke(stroke)
                             .corner_radius(8.0)
-                            .inner_margin(8.0)
+                            .inner_margin(10.0)
                             .show(ui, |ui| {
-                                ui.set_width(card_w - 16.0);
+                                ui.set_width(card_w - 20.0);
                                 ui.vertical(|ui| {
-                                    let thumb_area = ui
-                                        .allocate_ui(Vec2::new(card_w - 16.0, 132.0), |ui| {
-                                            ui.centered_and_justified(|ui| {
-                                                if let Some(tex) = thumbs.get_or_load(
-                                                    ui.ctx(),
-                                                    library,
-                                                    &entry.meta.id,
-                                                ) {
-                                                    let sz = fit_size(
-                                                        tex.size_vec2(),
-                                                        Vec2::new(card_w - 20.0, 128.0),
-                                                    );
-                                                    ui.add(
-                                                        egui::Image::new(tex)
-                                                            .fit_to_exact_size(sz)
-                                                            .sense(egui::Sense::click()),
-                                                    )
-                                                } else {
-                                                    ui.label("Loading…")
-                                                }
+                                    let thumb_resp = egui::Frame::NONE
+                                        .fill(palette.bg_canvas)
+                                        .corner_radius(6.0)
+                                        .show(ui, |ui| {
+                                            ui.allocate_ui(Vec2::new(card_w - 20.0, 134.0), |ui| {
+                                                ui.centered_and_justified(|ui| {
+                                                    if let Some(tex) = thumbs.get_or_load(
+                                                        ui.ctx(),
+                                                        library,
+                                                        &entry.meta.id,
+                                                    ) {
+                                                        let sz = fit_size(
+                                                            tex.size_vec2(),
+                                                            Vec2::new(card_w - 28.0, 126.0),
+                                                        );
+                                                        ui.add(
+                                                            egui::Image::new(tex)
+                                                                .fit_to_exact_size(sz)
+                                                                .sense(egui::Sense::click()),
+                                                        )
+                                                    } else {
+                                                        ui.label("Loading…")
+                                                    }
+                                                })
+                                                .inner
                                             })
                                             .inner
                                         })
                                         .inner;
 
-                                    if thumb_area.clicked() {
+                                    if thumb_resp.clicked() {
                                         action = Some(LibraryAction::Open(entry.meta.id.clone()));
                                     }
 
-                                    ui.add_space(6.0);
+                                    ui.add_space(8.0);
                                     let title = truncate_text(&entry.meta.source_title, 28);
-                                    ui.label(RichText::new(title).strong().size(13.0));
+                                    ui.label(
+                                        RichText::new(title)
+                                            .strong()
+                                            .size(13.5)
+                                            .color(palette.text_primary),
+                                    );
                                     ui.label(
                                         RichText::new(format!(
                                             "{} • {}×{} • {}",
@@ -328,10 +356,10 @@ pub fn show_library_grid(
                                             entry.meta.height,
                                             entry.meta.created_at.format("%b %d, %H:%M")
                                         ))
-                                        .size(11.0)
-                                        .color(Color32::from_rgb(156, 163, 175)),
+                                        .size(11.5)
+                                        .color(palette.text_secondary),
                                     );
-                                    ui.add_space(4.0);
+                                    ui.add_space(6.0);
                                     ui.horizontal(|ui| {
                                         if ui.small_button("Edit").clicked() {
                                             action =
@@ -347,8 +375,7 @@ pub fn show_library_grid(
                                         }
                                         if ui
                                             .small_button(
-                                                RichText::new("Del")
-                                                    .color(Color32::from_rgb(239, 68, 68)),
+                                                RichText::new("Delete").color(palette.danger),
                                             )
                                             .clicked()
                                         {

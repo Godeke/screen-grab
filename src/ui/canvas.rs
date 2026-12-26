@@ -1,5 +1,6 @@
 use crate::editor::{EditorDocument, EditorTool};
 use crate::model::{Annotation, AnnotationKind, RgbaColor};
+use crate::ui::theme::FluentPalette;
 use egui::{Color32, FontId, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Vec2};
 
 pub struct CanvasInteractionState {
@@ -73,6 +74,7 @@ pub fn show_editor_canvas(
     tool: EditorTool,
     style: &ToolStyle,
     state: &mut CanvasInteractionState,
+    palette: &FluentPalette,
 ) -> CanvasResult {
     let mut out = CanvasResult {
         annotations_changed: false,
@@ -95,8 +97,8 @@ pub fn show_editor_canvas(
     let (response, painter) = ui.allocate_painter(avail.size(), Sense::click_and_drag());
     let canvas_rect = response.rect;
 
-    // Dark checkerboard/charcoal studio backdrop
-    painter.rect_filled(canvas_rect, 0.0, Color32::from_rgb(20, 22, 26));
+    // Calm themed studio backdrop behind the captured screenshot
+    painter.rect_filled(canvas_rect, 0.0, palette.bg_canvas);
 
     // Handle Ctrl+Scroll zoom & Scroll/Middle-drag pan
     if response.hovered() {
@@ -141,11 +143,18 @@ pub fn show_editor_canvas(
         ]
     };
 
-    // Subtle drop shadow + border around image
+    // Layered Fluent elevation shadow + crisp 1px border around captured image
+    let shadow_alpha_outer = if palette.is_dark { 85 } else { 24 };
+    let shadow_alpha_inner = if palette.is_dark { 130 } else { 38 };
     painter.rect_filled(
-        img_rect.expand(2.0),
-        2.0,
-        Color32::from_rgba_unmultiplied(0, 0, 0, 140),
+        img_rect.translate(Vec2::new(0.0, 4.0)).expand(5.0),
+        6.0,
+        Color32::from_rgba_unmultiplied(0, 0, 0, shadow_alpha_outer),
+    );
+    painter.rect_filled(
+        img_rect.translate(Vec2::new(0.0, 2.0)).expand(2.0),
+        3.0,
+        Color32::from_rgba_unmultiplied(0, 0, 0, shadow_alpha_inner),
     );
     painter.image(
         texture.id(),
@@ -156,14 +165,21 @@ pub fn show_editor_canvas(
     painter.rect_stroke(
         img_rect,
         0.0,
-        Stroke::new(1.0_f32, Color32::from_rgb(65, 70, 82)),
+        Stroke::new(1.0_f32, palette.border_strong),
         StrokeKind::Outside,
     );
 
     // Paint all persisted annotations
     for ann in &doc.annotations {
         let is_selected = doc.selected_id == Some(ann.id);
-        paint_annotation(&painter, ann, &to_screen, state.zoom, is_selected);
+        paint_annotation(
+            &painter,
+            ann,
+            &to_screen,
+            state.zoom,
+            is_selected,
+            palette.accent,
+        );
     }
 
     // Paint in-progress drawing preview
@@ -203,7 +219,7 @@ pub fn show_editor_canvas(
                 stroke_width: style.stroke_width,
                 kind,
             };
-            paint_annotation(&painter, &preview, &to_screen, state.zoom, false);
+            paint_annotation(&painter, &preview, &to_screen, state.zoom, false, palette.accent);
         }
     }
 
@@ -237,7 +253,7 @@ pub fn show_editor_canvas(
                 painter.rect_stroke(
                     r,
                     0.0,
-                    Stroke::new(2.0_f32, Color32::from_rgb(255, 190, 11)),
+                    Stroke::new(2.0_f32, palette.accent),
                     StrokeKind::Outside,
                 );
             }
@@ -277,8 +293,9 @@ pub fn show_editor_canvas(
                     .order(egui::Order::Foreground)
                     .show(ui.ctx(), |ui| {
                         egui::Frame::popup(ui.style())
-                            .fill(Color32::from_rgb(28, 32, 40))
-                            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(255, 190, 11)))
+                            .fill(palette.bg_card)
+                            .stroke(Stroke::new(1.5_f32, palette.accent))
+                            .corner_radius(8.0)
                             .show(ui, |ui| {
                                 ui.set_min_width(220.0);
                                 let resp = ui.add(
@@ -327,11 +344,12 @@ pub fn show_editor_canvas(
                 .order(egui::Order::Foreground)
                 .show(ui.ctx(), |ui| {
                     egui::Frame::popup(ui.style())
-                        .fill(Color32::from_rgb(28, 32, 40))
-                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(255, 190, 11)))
+                        .fill(palette.bg_card)
+                        .stroke(Stroke::new(1.5_f32, palette.accent))
+                        .corner_radius(8.0)
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
-                                if ui.button("✔ Apply Crop").clicked() {
+                                if ui.button("Apply Crop").clicked() {
                                     if doc.apply_crop(c0, c1) {
                                         state.crop_rect = None;
                                         state.fit_requested = true;
@@ -554,6 +572,7 @@ fn paint_annotation(
     to_screen: &impl Fn([f32; 2]) -> Pos2,
     zoom: f32,
     selected: bool,
+    accent: Color32,
 ) {
     let color = ann.color.to_egui();
     let sw = (ann.stroke_width * zoom).max(1.0);
@@ -727,7 +746,7 @@ fn paint_annotation(
         painter.rect_stroke(
             sel_rect,
             2.0,
-            Stroke::new(1.5_f32, Color32::from_rgb(56, 189, 248)),
+            Stroke::new(1.5_f32, accent),
             StrokeKind::Outside,
         );
     }

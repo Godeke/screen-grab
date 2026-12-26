@@ -3,8 +3,15 @@ use crossbeam_channel::Sender;
 use std::mem::size_of;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
-use windows::Win32::Graphics::Dwm::DwmFlush;
+use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Graphics::Dwm::{
+    DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
+    DWMWA_WINDOW_CORNER_PREFERENCE, DwmFlush, DwmGetColorizationColor, DwmSetWindowAttribute,
+};
+use windows::Win32::Graphics::Gdi::{
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateDIBSection, DIB_RGB_COLORS,
+    DeleteObject, GetDC, ReleaseDC,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     HOT_KEY_MODIFIERS, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey, UnregisterHotKey,
@@ -14,14 +21,15 @@ use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, GetCursorPos, GetMessageW, GetWindowLongPtrW, GWLP_USERDATA, IDI_APPLICATION,
-    LoadIconW, MF_SEPARATOR, MF_STRING, MSG, PostQuitMessage, RegisterClassW, SetForegroundWindow,
-    SetWindowLongPtrW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TrackPopupMenu,
-    TranslateMessage, WM_APP, WM_DESTROY, WM_HOTKEY, WM_LBUTTONDBLCLK, WM_RBUTTONUP, WNDCLASSW,
-    WS_OVERLAPPEDWINDOW,
+    AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
+    DestroyMenu, DestroyWindow, DispatchMessageW, EnumWindows, GetCursorPos, GetMessageW,
+    GetWindowLongPtrW, GetWindowThreadProcessId, GWLP_USERDATA, HICON, ICONINFO, IDI_APPLICATION,
+    IsWindowVisible, LoadIconW, MF_SEPARATOR, MF_STRING, MSG, PostQuitMessage, RegisterClassW,
+    SetForegroundWindow, SetWindowLongPtrW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD,
+    TrackPopupMenu, TranslateMessage, WM_APP, WM_DESTROY, WM_HOTKEY, WM_LBUTTONDBLCLK,
+    WM_RBUTTONUP, WNDCLASSW, WS_OVERLAPPEDWINDOW,
 };
-use windows::core::PCWSTR;
+use windows::core::{BOOL, PCWSTR};
 
 const WM_TRAY_ICON: u32 = WM_APP + 1;
 
@@ -146,14 +154,16 @@ pub fn spawn_platform_listener(
             .is_ok();
             css_ok_c.store(ok_l, Ordering::SeqCst);
 
-            // Add System Tray Icon
+            // Add System Tray Icon (using our custom Fluent viewfinder icon)
+            let custom_tray_icon = create_hicon_from_rgba(&build_app_icon_rgba(32), 32, 32);
             let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
             nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
             nid.hWnd = hwnd;
             nid.uID = 1;
             nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
             nid.uCallbackMessage = WM_TRAY_ICON;
-            nid.hIcon = LoadIconW(None, IDI_APPLICATION).unwrap_or_default();
+            nid.hIcon = custom_tray_icon
+                .unwrap_or_else(|| LoadIconW(None, IDI_APPLICATION).unwrap_or_default());
             let tip = "ScreenGrab — Ctrl+Shift+X to Capture (Right-click for menu)";
             for (dst, src) in nid.szTip.iter_mut().zip(tip.encode_utf16()) {
                 *dst = src;
@@ -169,6 +179,9 @@ pub fn spawn_platform_listener(
             }
 
             let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+            if let Some(hicon) = custom_tray_icon {
+                let _ = DestroyIcon(hicon);
+            }
             let _ = UnregisterHotKey(Some(hwnd), HOTKEY_ID_PRINT_SCREEN);
             let _ = UnregisterHotKey(Some(hwnd), HOTKEY_ID_CTRL_SHIFT_X);
             let _ = UnregisterHotKey(Some(hwnd), HOTKEY_ID_CTRL_SHIFT_SCROLL);
@@ -328,5 +341,271 @@ pub fn wait_for_dwm_compose() {
     unsafe {
         let _ = DwmFlush();
         let _ = DwmFlush();
+    }
+}
+
+/// Reads the user's active Windows 11 accent color from DWM (`[r, g, b]`).
+pub fn read_windows_accent_color() -> Option<[u8; 3]> {
+    unsafe {
+        let mut argb: u32 = 0;
+        let mut opaque = BOOL(0);
+        if DwmGetColorizationColor(&mut argb, &mut opaque).is_ok() {
+            let r = ((argb >> 16) & 0xFF) as u8;
+            let g = ((argb >> 8) & 0xFF) as u8;
+            let b = (argb & 0xFF) as u8;
+            if r != 0 || g != 0 || b != 0 {
+                return Some([r, g, b]);
+            }
+        }
+        None
+    }
+}
+
+/// Applies native Windows 11 DWM titlebar colors, rounded corners, and dark/light caption buttons
+/// to our visible editor window so the OS chrome blends seamlessly with the Fluent header.
+pub fn apply_win11_window_chrome(
+    dark: bool,
+    caption_rgb: [u8; 3],
+    text_rgb: [u8; 3],
+    border_rgb: [u8; 3],
+) -> bool {
+    struct Ctx {
+        pid: u32,
+        out: Vec<HWND>,
+    }
+
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = unsafe { &mut *(lparam.0 as *mut Ctx) };
+        unsafe {
+            if !IsWindowVisible(hwnd).as_bool() {
+                return BOOL(1);
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if pid == ctx.pid {
+                ctx.out.push(hwnd);
+            }
+        }
+        BOOL(1)
+    }
+
+    let mut ctx = Ctx {
+        pid: std::process::id(),
+        out: Vec::new(),
+    };
+    unsafe {
+        let _ = EnumWindows(Some(enum_proc), LPARAM(&mut ctx as *mut Ctx as isize));
+    }
+    if ctx.out.is_empty() {
+        return false;
+    }
+
+    let dark_val: i32 = if dark { 1 } else { 0 };
+    let caption_cref = COLORREF(
+        (caption_rgb[0] as u32) | ((caption_rgb[1] as u32) << 8) | ((caption_rgb[2] as u32) << 16),
+    );
+    let text_cref = COLORREF(
+        (text_rgb[0] as u32) | ((text_rgb[1] as u32) << 8) | ((text_rgb[2] as u32) << 16),
+    );
+    let border_cref = COLORREF(
+        (border_rgb[0] as u32) | ((border_rgb[1] as u32) << 8) | ((border_rgb[2] as u32) << 16),
+    );
+    let round_pref: u32 = 2; // DWMWCP_ROUND
+
+    for hwnd in ctx.out {
+        unsafe {
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE,
+                &dark_val as *const i32 as *const _,
+                size_of::<i32>() as u32,
+            );
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_CAPTION_COLOR,
+                &caption_cref as *const COLORREF as *const _,
+                size_of::<COLORREF>() as u32,
+            );
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_TEXT_COLOR,
+                &text_cref as *const COLORREF as *const _,
+                size_of::<COLORREF>() as u32,
+            );
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_BORDER_COLOR,
+                &border_cref as *const COLORREF as *const _,
+                size_of::<COLORREF>() as u32,
+            );
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                &round_pref as *const u32 as *const _,
+                size_of::<u32>() as u32,
+            );
+        }
+    }
+    true
+}
+
+/// Procedurally renders a crisp Windows 11 Fluent app icon (rounded accent tile with
+/// clean viewfinder corner brackets and aperture dot) as straight RGBA pixels.
+pub fn build_app_icon_rgba(size: u32) -> Vec<u8> {
+    use tiny_skia::{
+        Color, FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Stroke, Transform,
+    };
+
+    let Some(mut pixmap) = Pixmap::new(size, size) else {
+        return vec![0u8; (size * size * 4) as usize];
+    };
+    let s = size as f32;
+
+    // Rounded background tile in crisp Windows 11 Fluent Blue
+    let pad = s * 0.06;
+    let w = s - pad * 2.0;
+    let r = s * 0.22;
+    let k = 0.552_284_8 * r;
+    let mut bg = PathBuilder::new();
+    bg.move_to(pad + r, pad);
+    bg.line_to(pad + w - r, pad);
+    bg.cubic_to(pad + w - r + k, pad, pad + w, pad + r - k, pad + w, pad + r);
+    bg.line_to(pad + w, pad + w - r);
+    bg.cubic_to(
+        pad + w,
+        pad + w - r + k,
+        pad + w - r + k,
+        pad + w,
+        pad + w - r,
+        pad + w,
+    );
+    bg.line_to(pad + r, pad + w);
+    bg.cubic_to(pad + r - k, pad + w, pad, pad + w - r + k, pad, pad + w - r);
+    bg.line_to(pad, pad + r);
+    bg.cubic_to(pad, pad + r - k, pad + r - k, pad, pad + r, pad);
+    bg.close();
+
+    if let Some(path) = bg.finish() {
+        let mut paint = Paint {
+            anti_alias: true,
+            ..Default::default()
+        };
+        paint.set_color(Color::from_rgba8(0, 103, 192, 255));
+        pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+    }
+
+    // Crisp white viewfinder corner brackets
+    let m = s * 0.24;
+    let arm = s * 0.16;
+    let stroke = Stroke {
+        width: (s * 0.085).max(2.0),
+        line_cap: LineCap::Round,
+        line_join: LineJoin::Round,
+        ..Default::default()
+    };
+    let mut white = Paint {
+        anti_alias: true,
+        ..Default::default()
+    };
+    white.set_color(Color::WHITE);
+
+    let corners = [
+        [(m, m + arm), (m, m), (m + arm, m)],
+        [(s - m - arm, m), (s - m, m), (s - m, m + arm)],
+        [(s - m, s - m - arm), (s - m, s - m), (s - m - arm, s - m)],
+        [(m + arm, s - m), (m, s - m), (m, s - m - arm)],
+    ];
+    for c in corners {
+        let mut pb = PathBuilder::new();
+        pb.move_to(c[0].0, c[0].1);
+        pb.line_to(c[1].0, c[1].1);
+        pb.line_to(c[2].0, c[2].1);
+        if let Some(p) = pb.finish() {
+            pixmap.stroke_path(&p, &white, &stroke, Transform::identity(), None);
+        }
+    }
+
+    // Center viewfinder capture lens dot
+    if let Some(dot) = PathBuilder::from_circle(s * 0.5, s * 0.5, s * 0.12) {
+        let mut accent_dot = Paint {
+            anti_alias: true,
+            ..Default::default()
+        };
+        accent_dot.set_color(Color::from_rgba8(118, 214, 255, 255));
+        pixmap.fill_path(
+            &dot,
+            &accent_dot,
+            FillRule::Winding,
+            Transform::identity(),
+            None,
+        );
+    }
+
+    // Un-premultiply RGBA for IconData / HICON
+    let mut out = vec![0u8; pixmap.data().len()];
+    for (src, dst) in pixmap.data().chunks_exact(4).zip(out.chunks_exact_mut(4)) {
+        let a = src[3];
+        if a == 255 {
+            dst.copy_from_slice(src);
+        } else if a == 0 {
+            dst.copy_from_slice(&[0, 0, 0, 0]);
+        } else {
+            let af = a as f32 / 255.0;
+            dst[0] = ((src[0] as f32 / af).min(255.0)) as u8;
+            dst[1] = ((src[1] as f32 / af).min(255.0)) as u8;
+            dst[2] = ((src[2] as f32 / af).min(255.0)) as u8;
+            dst[3] = a;
+        }
+    }
+    out
+}
+
+unsafe fn create_hicon_from_rgba(rgba: &[u8], w: i32, h: i32) -> Option<HICON> {
+    unsafe {
+        let hdc = GetDC(None);
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            bmiColors: [Default::default()],
+        };
+        let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+        let Ok(hbmp_color) = CreateDIBSection(Some(hdc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0)
+        else {
+            let _ = ReleaseDC(None, hdc);
+            return None;
+        };
+        let _ = ReleaseDC(None, hdc);
+        if bits.is_null() {
+            let _ = DeleteObject(hbmp_color.into());
+            return None;
+        }
+
+        let dst = std::slice::from_raw_parts_mut(bits as *mut u8, (w * h * 4) as usize);
+        for (s, d) in rgba.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
+            d[0] = s[2]; // B
+            d[1] = s[1]; // G
+            d[2] = s[0]; // R
+            d[3] = s[3]; // A
+        }
+
+        let hbmp_mask = CreateBitmap(w, h, 1, 1, None);
+        let ii = ICONINFO {
+            fIcon: BOOL(1),
+            xHotspot: 0,
+            yHotspot: 0,
+            hbmMask: hbmp_mask,
+            hbmColor: hbmp_color,
+        };
+        let hicon = CreateIconIndirect(&ii).ok();
+        let _ = DeleteObject(hbmp_color.into());
+        let _ = DeleteObject(hbmp_mask.into());
+        hicon
     }
 }

@@ -1,5 +1,7 @@
 pub mod canvas;
+pub mod icons;
 pub mod library_view;
+pub mod theme;
 
 use crate::capture::{
     CaptureOutcome, run_capture_session,
@@ -7,16 +9,23 @@ use crate::capture::{
 };
 use crate::editor::{DocumentHistory, EditorDocument, EditorTool};
 use crate::library::CaptureLibrary;
-use crate::model::{AppSettings, CaptureMode, RgbaColor};
+use crate::model::{AppSettings, CaptureMode, RgbaColor, ThemeMode};
 use crate::platform::{
-    HotkeyStatus, PlatformEvent, spawn_platform_listener, wait_for_dwm_compose,
+    HotkeyStatus, PlatformEvent, apply_win11_window_chrome, read_windows_accent_color,
+    spawn_platform_listener, wait_for_dwm_compose,
 };
 use crate::ui::canvas::{CanvasInteractionState, ToolStyle, show_editor_canvas};
+use crate::ui::icons::{
+    Icon, fluent_filled_button, fluent_pivot_tab, fluent_tool_rail_item, fluent_toolbar_button,
+};
 use crate::ui::library_view::{
     LibraryAction, ThumbnailCache, show_library_grid, show_recent_tray,
 };
+use crate::ui::theme::{FluentPalette, configure_fluent_themes, install_windows_fonts};
 use crossbeam_channel::{Receiver, Sender, unbounded};
-use egui::{Color32, ColorImage, RichText, TextureHandle, TextureOptions, ViewportCommand};
+use egui::{
+    Color32, ColorImage, Margin, RichText, Stroke, TextureHandle, TextureOptions, ViewportCommand,
+};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
@@ -51,6 +60,11 @@ pub struct ScreenGrabApp {
     stroke_slider_snapshot_taken: bool,
     color_picker_snapshot_taken: bool,
 
+    // Theme & Windows 11 chrome state
+    system_accent: Option<[u8; 3]>,
+    last_chrome_dark: Option<bool>,
+    last_use_system_accent: bool,
+
     // Library filters
     library_search: String,
     library_mode_filter: Option<CaptureMode>,
@@ -71,9 +85,18 @@ pub struct ScreenGrabApp {
 
 impl ScreenGrabApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        apply_dark_theme(&cc.egui_ctx);
+        install_windows_fonts(&cc.egui_ctx);
 
         let settings = AppSettings::load();
+        let system_accent = read_windows_accent_color();
+        let active_accent = if settings.use_system_accent {
+            system_accent
+        } else {
+            None
+        };
+        configure_fluent_themes(&cc.egui_ctx, active_accent);
+        apply_egui_theme_pref(&cc.egui_ctx, settings.theme_mode);
+
         let library = CaptureLibrary::open(settings.library_dir.clone());
         let capture_mode = settings.default_mode;
 
@@ -86,6 +109,8 @@ impl ScreenGrabApp {
             platform_tx,
             Arc::new(move || ctx_clone.request_repaint()),
         );
+
+        let last_use_system_accent = settings.use_system_accent;
 
         let mut app = Self {
             settings,
@@ -101,6 +126,9 @@ impl ScreenGrabApp {
             canvas_state: CanvasInteractionState::default(),
             stroke_slider_snapshot_taken: false,
             color_picker_snapshot_taken: false,
+            system_accent,
+            last_chrome_dark: None,
+            last_use_system_accent,
             library_search: String::new(),
             library_mode_filter: None,
             platform_rx,
@@ -114,11 +142,49 @@ impl ScreenGrabApp {
             show_recent_tray: true,
         };
 
-        // Load most recent capture into editor on startup if one exists
         if let Some(first_id) = app.library.entries.first().map(|e| e.meta.id.clone()) {
             app.open_library_item(&first_id);
         }
         app
+    }
+
+    fn resolve_palette(&mut self, ctx: &egui::Context) -> FluentPalette {
+        apply_egui_theme_pref(ctx, self.settings.theme_mode);
+
+        let active_accent = if self.settings.use_system_accent {
+            self.system_accent
+        } else {
+            None
+        };
+        if self.last_use_system_accent != self.settings.use_system_accent {
+            configure_fluent_themes(ctx, active_accent);
+            self.last_use_system_accent = self.settings.use_system_accent;
+            self.last_chrome_dark = None;
+        }
+
+        let is_dark = match self.settings.theme_mode {
+            ThemeMode::System => ctx
+                .system_theme()
+                .map(|t| t == egui::Theme::Dark)
+                .unwrap_or_else(|| ctx.theme() == egui::Theme::Dark),
+            ThemeMode::Light => false,
+            ThemeMode::Dark => true,
+        };
+
+        let palette = FluentPalette::for_mode(is_dark, active_accent);
+
+        if self.last_chrome_dark != Some(is_dark) {
+            if apply_win11_window_chrome(
+                is_dark,
+                palette.caption_rgb(),
+                palette.text_rgb(),
+                palette.border_rgb(),
+            ) {
+                self.last_chrome_dark = Some(is_dark);
+            }
+        }
+
+        palette
     }
 
     fn set_status(&mut self, msg: impl Into<String>) {
@@ -126,7 +192,12 @@ impl ScreenGrabApp {
         self.status_time = Instant::now();
     }
 
-    fn start_capture(&mut self, ctx: &egui::Context, mode: CaptureMode, override_delay: Option<u32>) {
+    fn start_capture(
+        &mut self,
+        ctx: &egui::Context,
+        mode: CaptureMode,
+        override_delay: Option<u32>,
+    ) {
         if self.capture_in_progress {
             return;
         }
@@ -143,7 +214,6 @@ impl ScreenGrabApp {
                 .input(|i| i.viewport().outer_rect.map(|r| r.min))
                 .unwrap_or(egui::pos2(120.0, 120.0));
             if was_maximized {
-                // Keep restored anchor strictly inside the same monitor before re-maximizing
                 outer_pos += egui::vec2(24.0, 24.0);
             }
             self.stashed_window = Some(StashedWindowPos {
@@ -197,7 +267,6 @@ impl ScreenGrabApp {
     }
 
     fn poll_events(&mut self, ctx: &egui::Context) {
-        // Handle tray & global hotkey events
         while let Ok(ev) = self.platform_rx.try_recv() {
             match ev {
                 PlatformEvent::TriggerCapture {
@@ -215,7 +284,6 @@ impl ScreenGrabApp {
             }
         }
 
-        // Handle completed capture worker results
         while let Ok(outcome) = self.capture_rx.try_recv() {
             self.capture_in_progress = false;
             match outcome {
@@ -549,6 +617,7 @@ impl ScreenGrabApp {
 
 impl eframe::App for ScreenGrabApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let palette = self.resolve_palette(ctx);
         self.poll_events(ctx);
         self.handle_editor_shortcuts(ctx);
 
@@ -566,28 +635,30 @@ impl eframe::App for ScreenGrabApp {
             }
         }
 
-        // 1. TOP HEADER BAR (Capture controls + Tabs + Export actions)
+        // 1. TOP FLUENT COMMAND BAR (blends seamlessly with the Windows 11 DWM titlebar)
         egui::TopBottomPanel::top("top_header_bar")
-            .exact_height(48.0)
+            .exact_height(52.0)
+            .frame(
+                egui::Frame::NONE
+                    .fill(palette.bg_window)
+                    .inner_margin(Margin::symmetric(12, 8))
+                    .stroke(Stroke::new(1.0_f32, palette.border_subtle)),
+            )
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
 
-                    // Signature Snagit-inspired Red/Amber Capture Button
-                    let cap_btn = egui::Button::new(
-                        RichText::new("●  Capture")
-                            .strong()
-                            .size(14.0)
-                            .color(Color32::WHITE),
+                    if fluent_filled_button(
+                        ui,
+                        Some(Icon::Capture),
+                        "Capture",
+                        palette.capture_fill,
+                        palette.capture_hover,
+                        Color32::WHITE,
+                        !self.capture_in_progress,
                     )
-                    .fill(Color32::from_rgb(220, 38, 38))
-                    .corner_radius(6.0)
-                    .min_size(egui::vec2(98.0, 32.0));
-
-                    if ui
-                        .add_enabled(!self.capture_in_progress, cap_btn)
-                        .on_hover_text("Start capture (Global hotkey: Ctrl+Shift+X or PrintScreen)")
-                        .clicked()
+                    .on_hover_text("Start capture (Ctrl+Shift+X or PrintScreen)")
+                    .clicked()
                     {
                         self.start_capture(ctx, self.capture_mode, None);
                     }
@@ -595,10 +666,12 @@ impl eframe::App for ScreenGrabApp {
                     // Capture Mode selector
                     egui::ComboBox::from_id_salt("capture_mode_combo")
                         .selected_text(self.capture_mode.label())
-                        .width(105.0)
+                        .width(106.0)
                         .show_ui(ui, |ui| {
                             for m in CaptureMode::all() {
-                                if ui.selectable_value(&mut self.capture_mode, m, m.label()).changed()
+                                if ui
+                                    .selectable_value(&mut self.capture_mode, m, m.label())
+                                    .changed()
                                 {
                                     self.settings.default_mode = m;
                                     self.settings.save();
@@ -606,7 +679,7 @@ impl eframe::App for ScreenGrabApp {
                             }
                         });
 
-                    // Capture Delay selector (Requirement 5)
+                    // Capture Delay selector
                     let delay_label = if self.settings.delay_seconds == 0 {
                         "No Delay".to_string()
                     } else {
@@ -614,7 +687,7 @@ impl eframe::App for ScreenGrabApp {
                     };
                     egui::ComboBox::from_id_salt("capture_delay_combo")
                         .selected_text(delay_label)
-                        .width(86.0)
+                        .width(88.0)
                         .show_ui(ui, |ui| {
                             for sec in [0u32, 2, 3, 5, 10] {
                                 let lbl = if sec == 0 {
@@ -631,37 +704,71 @@ impl eframe::App for ScreenGrabApp {
                             }
                         });
 
+                    ui.add_space(6.0);
                     ui.separator();
+                    ui.add_space(6.0);
 
-                    // View Tabs
-                    ui.selectable_value(&mut self.active_tab, ActiveTab::Editor, "Editor");
-                    ui.selectable_value(
-                        &mut self.active_tab,
-                        ActiveTab::Library,
-                        format!("Library ({})", self.library.entries.len()),
-                    );
-                    ui.selectable_value(&mut self.active_tab, ActiveTab::Settings, "Settings");
+                    // Windows 11 Fluent pivot tabs
+                    if fluent_pivot_tab(
+                        ui,
+                        &palette,
+                        "Editor",
+                        self.active_tab == ActiveTab::Editor,
+                    )
+                    .clicked()
+                    {
+                        self.active_tab = ActiveTab::Editor;
+                    }
+                    let lib_lbl = format!("Library ({})", self.library.entries.len());
+                    if fluent_pivot_tab(
+                        ui,
+                        &palette,
+                        &lib_lbl,
+                        self.active_tab == ActiveTab::Library,
+                    )
+                    .clicked()
+                    {
+                        self.active_tab = ActiveTab::Library;
+                    }
+                    if fluent_pivot_tab(
+                        ui,
+                        &palette,
+                        "Settings",
+                        self.active_tab == ActiveTab::Settings,
+                    )
+                    .clicked()
+                    {
+                        self.active_tab = ActiveTab::Settings;
+                    }
 
-                    // Right-side Quick Export Actions
+                    // Right-side Fluent actions
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let has_doc = self.doc.is_some();
 
-                        if ui
-                            .add_enabled(
-                                has_doc,
-                                egui::Button::new(
-                                    RichText::new("Copy (Ctrl+C)").strong().color(Color32::BLACK),
-                                )
-                                .fill(Color32::from_rgb(255, 190, 11)),
-                            )
-                            .clicked()
+                        if fluent_filled_button(
+                            ui,
+                            Some(Icon::Copy),
+                            "Copy",
+                            palette.accent,
+                            palette.accent_hover,
+                            palette.on_accent,
+                            has_doc,
+                        )
+                        .on_hover_text("Copy annotated image to clipboard (Ctrl+C)")
+                        .clicked()
                         {
                             self.copy_current_to_clipboard();
                         }
 
-                        if ui
-                            .add_enabled(has_doc, egui::Button::new("Save As…"))
-                            .clicked()
+                        if fluent_toolbar_button(
+                            ui,
+                            &palette,
+                            Some(Icon::Save),
+                            "Save As…",
+                            has_doc,
+                        )
+                        .on_hover_text("Export image to file (Ctrl+S)")
+                        .clicked()
                         {
                             self.export_current_as();
                         }
@@ -671,66 +778,66 @@ impl eframe::App for ScreenGrabApp {
                             .as_ref()
                             .map(|d| (!d.undo_stack.is_empty(), !d.redo_stack.is_empty()))
                             .unwrap_or((false, false));
-                        let mut trigger_undo = false;
-                        let mut trigger_redo = false;
+
                         if has_doc {
-                            if ui
-                                .add_enabled(can_redo, egui::Button::new("Redo"))
-                                .on_hover_text("Ctrl+Y")
-                                .clicked()
-                            {
-                                trigger_redo = true;
+                            ui.separator();
+                            let redo_clicked =
+                                fluent_toolbar_button(ui, &palette, Some(Icon::Redo), "", can_redo)
+                                    .on_hover_text("Redo (Ctrl+Y)")
+                                    .clicked();
+                            let undo_clicked =
+                                fluent_toolbar_button(ui, &palette, Some(Icon::Undo), "", can_undo)
+                                    .on_hover_text("Undo (Ctrl+Z)")
+                                    .clicked();
+                            if undo_clicked {
+                                self.perform_undo();
                             }
-                            if ui
-                                .add_enabled(can_undo, egui::Button::new("Undo"))
-                                .on_hover_text("Ctrl+Z")
-                                .clicked()
-                            {
-                                trigger_undo = true;
+                            if redo_clicked {
+                                self.perform_redo();
                             }
-                        }
-                        if trigger_undo {
-                            self.perform_undo();
-                        }
-                        if trigger_redo {
-                            self.perform_redo();
                         }
                     });
                 });
             });
 
-        // 2. BOTTOM STATUS BAR
+        // 2. BOTTOM STATUS BAR (high-contrast legible metadata + crisp chevron toggle)
         egui::TopBottomPanel::bottom("status_bar")
-            .exact_height(24.0)
+            .exact_height(30.0)
+            .frame(
+                egui::Frame::NONE
+                    .fill(palette.bg_window)
+                    .inner_margin(Margin::symmetric(12, 4))
+                    .stroke(Stroke::new(1.0_f32, palette.border_subtle)),
+            )
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
                     ui.label(
                         RichText::new(&self.status_message)
-                            .size(11.5)
-                            .color(Color32::from_rgb(175, 184, 198)),
+                            .size(12.0)
+                            .color(palette.text_secondary),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if self.active_tab == ActiveTab::Editor {
-                            let lbl = if self.show_recent_tray {
-                                "Hide Tray ▼"
+                            let (ic, lbl) = if self.show_recent_tray {
+                                (Icon::ChevronDown, "Hide Tray")
                             } else {
-                                "Recent Tray ▲"
+                                (Icon::ChevronUp, "Recent Tray")
                             };
-                            if ui.small_button(lbl).clicked() {
+                            if fluent_toolbar_button(ui, &palette, Some(ic), lbl, true).clicked() {
                                 self.show_recent_tray = !self.show_recent_tray;
                             }
                         }
                         if let Some(ref doc) = self.doc {
                             ui.label(
                                 RichText::new(format!(
-                                    "{}×{} px  •  {}%  •  {}",
+                                    "{}×{} px   •   {}%   •   {}",
                                     doc.base_image.width(),
                                     doc.base_image.height(),
                                     (self.canvas_state.zoom * 100.0).round() as i32,
                                     doc.source_title
                                 ))
-                                .size(11.5)
-                                .color(Color32::from_rgb(140, 148, 162)),
+                                .size(12.0)
+                                .color(palette.text_secondary),
                             );
                         }
                     });
@@ -742,13 +849,20 @@ impl eframe::App for ScreenGrabApp {
             let active_id = self.doc.as_ref().map(|d| d.capture_id.clone());
             let mut tray_action = None;
             egui::TopBottomPanel::bottom("recent_tray_panel")
-                .exact_height(132.0)
+                .exact_height(152.0)
+                .frame(
+                    egui::Frame::NONE
+                        .fill(palette.bg_surface)
+                        .inner_margin(Margin::symmetric(12, 8))
+                        .stroke(Stroke::new(1.0_f32, palette.border_subtle)),
+                )
                 .show(ctx, |ui| {
                     tray_action = show_recent_tray(
                         ui,
                         &self.library,
                         &mut self.thumbs,
                         active_id.as_deref(),
+                        &palette,
                     );
                 });
             if let Some(act) = tray_action {
@@ -758,63 +872,70 @@ impl eframe::App for ScreenGrabApp {
 
         // 4. MAIN WORKSPACE CONTENT
         match self.active_tab {
-            ActiveTab::Editor => self.show_editor_view(ctx),
+            ActiveTab::Editor => self.show_editor_view(ctx, &palette),
             ActiveTab::Library => {
                 let active_id = self.doc.as_ref().map(|d| d.capture_id.clone());
                 let mut lib_action = None;
-                egui::CentralPanel::default().show(ctx, |ui| {
-                    lib_action = show_library_grid(
-                        ui,
-                        &self.library,
-                        &mut self.thumbs,
-                        &mut self.library_search,
-                        &mut self.library_mode_filter,
-                        active_id.as_deref(),
-                    );
-                });
+                egui::CentralPanel::default()
+                    .frame(
+                        egui::Frame::NONE
+                            .fill(palette.bg_surface)
+                            .inner_margin(Margin::same(16)),
+                    )
+                    .show(ctx, |ui| {
+                        lib_action = show_library_grid(
+                            ui,
+                            &self.library,
+                            &mut self.thumbs,
+                            &mut self.library_search,
+                            &mut self.library_mode_filter,
+                            active_id.as_deref(),
+                            &palette,
+                        );
+                    });
                 if let Some(act) = lib_action {
                     self.handle_library_action(act);
                 }
             }
-            ActiveTab::Settings => self.show_settings_view(ctx),
+            ActiveTab::Settings => self.show_settings_view(ctx, &palette),
         }
     }
 }
 
 impl ScreenGrabApp {
-    fn show_editor_view(&mut self, ctx: &egui::Context) {
-        // Left Vertical Tool Palette
+    fn show_editor_view(&mut self, ctx: &egui::Context, palette: &FluentPalette) {
+        // Left Windows 11 Fluent Tool Rail
         egui::SidePanel::left("editor_tool_palette")
-            .exact_width(92.0)
+            .exact_width(124.0)
             .resizable(false)
+            .frame(
+                egui::Frame::NONE
+                    .fill(palette.bg_window)
+                    .inner_margin(Margin::symmetric(8, 10))
+                    .stroke(Stroke::new(1.0_f32, palette.border_subtle)),
+            )
             .show(ctx, |ui| {
-                ui.add_space(6.0);
                 ui.label(
                     RichText::new("TOOLS")
-                        .size(10.5)
+                        .size(11.0)
                         .strong()
-                        .color(Color32::from_rgb(130, 138, 152)),
+                        .color(palette.text_secondary),
                 );
-                ui.add_space(4.0);
+                ui.add_space(6.0);
+                ui.spacing_mut().item_spacing.y = 3.0;
+
                 for t in EditorTool::all() {
                     let selected = self.tool == t;
-                    let btn = egui::Button::new(
-                        RichText::new(t.short_name())
-                            .size(12.5)
-                            .color(if selected {
-                                Color32::BLACK
-                            } else {
-                                Color32::from_rgb(225, 229, 238)
-                            }),
+                    if fluent_tool_rail_item(
+                        ui,
+                        palette,
+                        Icon::for_tool(t),
+                        t.short_name(),
+                        t.label(),
+                        selected,
                     )
-                    .fill(if selected {
-                        Color32::from_rgb(255, 190, 11)
-                    } else {
-                        Color32::from_rgb(32, 36, 44)
-                    })
-                    .min_size(egui::vec2(76.0, 28.0));
-
-                    if ui.add(btn).on_hover_text(t.label()).clicked() {
+                    .clicked()
+                    {
                         self.tool = t;
                         if t == EditorTool::Highlight {
                             self.style.color = RgbaColor::YELLOW;
@@ -826,12 +947,22 @@ impl ScreenGrabApp {
                 }
             });
 
-        // Tool Properties Sub-Bar
+        // Elevated Tool Properties Bar
         egui::TopBottomPanel::top("editor_props_bar")
-            .exact_height(38.0)
+            .exact_height(44.0)
+            .frame(
+                egui::Frame::NONE
+                    .fill(palette.bg_surface)
+                    .inner_margin(Margin::symmetric(12, 6))
+                    .stroke(Stroke::new(1.0_f32, palette.border_subtle)),
+            )
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
-                    ui.label(RichText::new("Color:").size(12.0));
+                    ui.label(
+                        RichText::new("Color")
+                            .size(12.5)
+                            .color(palette.text_secondary),
+                    );
                     let presets = [
                         RgbaColor::RED,
                         RgbaColor::ORANGE,
@@ -846,15 +977,20 @@ impl ScreenGrabApp {
                     for preset in presets {
                         let is_curr = self.style.color == preset;
                         let (rect, resp) =
-                            ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::click());
+                            ui.allocate_exact_size(egui::vec2(20.0, 20.0), egui::Sense::click());
                         ui.painter()
-                            .rect_filled(rect, 4.0, preset.to_egui());
+                            .circle_filled(rect.center(), 8.5, preset.to_egui());
+                        // Subtle border so White swatch is clear in Light mode and Black in Dark
+                        ui.painter().circle_stroke(
+                            rect.center(),
+                            8.5,
+                            Stroke::new(1.0_f32, palette.border_strong),
+                        );
                         if is_curr {
-                            ui.painter().rect_stroke(
-                                rect.expand(1.5),
-                                4.0,
-                                egui::Stroke::new(2.0_f32, Color32::WHITE),
-                                egui::StrokeKind::Outside,
+                            ui.painter().circle_stroke(
+                                rect.center(),
+                                10.5,
+                                Stroke::new(2.0_f32, palette.accent),
                             );
                         }
                         if resp.clicked() {
@@ -866,7 +1002,7 @@ impl ScreenGrabApp {
                         }
                     }
 
-                    // Custom RGB color picker (one undo snapshot per color-picker edit session)
+                    // Custom RGB color picker (one undo snapshot per gesture)
                     let mut custom_c = self.style.color.to_egui();
                     let color_resp = ui.color_edit_button_srgba(&mut custom_c);
                     if color_resp.changed() {
@@ -883,7 +1019,11 @@ impl ScreenGrabApp {
                     }
 
                     ui.separator();
-                    ui.label(RichText::new("Size:").size(12.0));
+                    ui.label(
+                        RichText::new("Size")
+                            .size(12.5)
+                            .color(palette.text_secondary),
+                    );
                     let slider_resp = ui.add(
                         egui::Slider::new(&mut self.style.stroke_width, 1.0..=16.0)
                             .show_value(true)
@@ -913,7 +1053,11 @@ impl ScreenGrabApp {
 
                     if self.tool == EditorTool::Text {
                         ui.separator();
-                        ui.label("Font:");
+                        ui.label(
+                            RichText::new("Font")
+                                .size(12.5)
+                                .color(palette.text_secondary),
+                        );
                         ui.add(
                             egui::DragValue::new(&mut self.style.font_size)
                                 .range(10.0..=72.0)
@@ -924,7 +1068,11 @@ impl ScreenGrabApp {
 
                     if self.tool == EditorTool::Blur {
                         ui.separator();
-                        ui.label("Block:");
+                        ui.label(
+                            RichText::new("Block")
+                                .size(12.5)
+                                .color(palette.text_secondary),
+                        );
                         ui.add(
                             egui::DragValue::new(&mut self.style.blur_block_size)
                                 .range(4..=32)
@@ -933,42 +1081,59 @@ impl ScreenGrabApp {
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button("Fit").on_hover_text("Ctrl+0").clicked() {
+                        if fluent_toolbar_button(ui, palette, Some(Icon::Fit), "Fit", true)
+                            .on_hover_text("Fit to window (Ctrl+0)")
+                            .clicked()
+                        {
                             self.canvas_state.fit_requested = true;
                         }
-                        if ui.small_button("100%").on_hover_text("Ctrl+1").clicked() {
+                        if fluent_toolbar_button(ui, palette, None, "100%", true)
+                            .on_hover_text("Actual size (Ctrl+1)")
+                            .clicked()
+                        {
                             self.canvas_state.zoom = 1.0;
                             self.canvas_state.pan = egui::Vec2::ZERO;
                         }
-                        if ui.small_button("+").clicked() {
+                        if fluent_toolbar_button(ui, palette, Some(Icon::ZoomIn), "", true)
+                            .on_hover_text("Zoom in")
+                            .clicked()
+                        {
                             self.canvas_state.zoom = (self.canvas_state.zoom * 1.25).min(8.0);
                         }
-                        if ui.small_button("-").clicked() {
+                        if fluent_toolbar_button(ui, palette, Some(Icon::ZoomOut), "", true)
+                            .on_hover_text("Zoom out")
+                            .clicked()
+                        {
                             self.canvas_state.zoom = (self.canvas_state.zoom / 1.25).max(0.05);
                         }
+
                         if self.doc.as_ref().and_then(|d| d.selected_id).is_some() {
                             ui.separator();
-                            if ui
-                                .small_button(
-                                    RichText::new("Delete Item")
-                                        .color(Color32::from_rgb(239, 68, 68)),
-                                )
-                                .clicked()
+                            if fluent_toolbar_button(
+                                ui,
+                                palette,
+                                Some(Icon::Trash),
+                                "Delete",
+                                true,
+                            )
+                            .on_hover_text("Delete selected annotation (Del)")
+                            .clicked()
                             {
                                 if let Some(ref mut d) = self.doc {
                                     d.delete_selected();
                                 }
+                                self.persist_current_document();
                             }
                         }
                     });
                 });
             });
 
-        // Main Interactive Canvas
+        // Main Interactive Studio Canvas
         let mut annotations_changed = false;
         let mut crop_applied = false;
         egui::CentralPanel::default()
-            .frame(egui::Frame::NONE.fill(Color32::from_rgb(20, 22, 26)))
+            .frame(egui::Frame::NONE.fill(palette.bg_canvas))
             .show(ctx, |ui| {
                 if let (Some(doc), Some(tex)) = (self.doc.as_mut(), self.doc_texture.as_ref()) {
                     let res = show_editor_canvas(
@@ -978,38 +1143,61 @@ impl ScreenGrabApp {
                         self.tool,
                         &self.style,
                         &mut self.canvas_state,
+                        palette,
                     );
                     annotations_changed = res.annotations_changed;
                     crop_applied = res.crop_applied;
                 } else {
                     ui.centered_and_justified(|ui| {
-                        ui.vertical_centered(|ui| {
-                            ui.add_space(60.0);
-                            ui.heading(
-                                RichText::new("ScreenGrab")
-                                    .size(28.0)
-                                    .color(Color32::from_rgb(255, 190, 11)),
-                            );
-                            ui.add_space(8.0);
-                            ui.label(
-                                RichText::new(
-                                    "Fast, native Rust screen capture, scrolling stitcher & editor",
-                                )
-                                .size(14.0)
-                                .color(Color32::from_rgb(180, 188, 200)),
-                            );
-                            ui.add_space(20.0);
-                            ui.label("Global Hotkeys:");
-                            ui.label("• Ctrl+Shift+X  (or PrintScreen)  —  All-in-One Frozen Capture");
-                            ui.label("• Ctrl+Shift+L  —  Scrolling Region Capture & Auto-Stitch");
-                            ui.add_space(16.0);
-                            if ui
-                                .button(RichText::new("Start Capture Now").size(15.0).strong())
-                                .clicked()
-                            {
-                                self.start_capture(ctx, self.capture_mode, None);
-                            }
-                        });
+                        egui::Frame::NONE
+                            .fill(palette.bg_card)
+                            .stroke(Stroke::new(1.0_f32, palette.border_subtle))
+                            .corner_radius(12.0)
+                            .inner_margin(Margin::same(28))
+                            .show(ui, |ui| {
+                                ui.set_max_width(440.0);
+                                ui.vertical_centered(|ui| {
+                                    ui.label(
+                                        RichText::new("ScreenGrab")
+                                            .size(26.0)
+                                            .strong()
+                                            .color(palette.text_primary),
+                                    );
+                                    ui.add_space(6.0);
+                                    ui.label(
+                                        RichText::new(
+                                            "Fast native Windows screen capture, scrolling stitcher & editor",
+                                        )
+                                        .size(13.5)
+                                        .color(palette.text_secondary),
+                                    );
+                                    ui.add_space(18.0);
+                                    ui.label(
+                                        RichText::new("Ctrl+Shift+X  (or PrintScreen)  —  All-in-One Capture")
+                                            .size(13.0)
+                                            .color(palette.text_primary),
+                                    );
+                                    ui.label(
+                                        RichText::new("Ctrl+Shift+L  —  Scrolling Region Capture")
+                                            .size(13.0)
+                                            .color(palette.text_primary),
+                                    );
+                                    ui.add_space(20.0);
+                                    if fluent_filled_button(
+                                        ui,
+                                        Some(Icon::Capture),
+                                        "Start Capture",
+                                        palette.accent,
+                                        palette.accent_hover,
+                                        palette.on_accent,
+                                        true,
+                                    )
+                                    .clicked()
+                                    {
+                                        self.start_capture(ctx, self.capture_mode, None);
+                                    }
+                                });
+                            });
                     });
                 }
             });
@@ -1029,138 +1217,228 @@ impl ScreenGrabApp {
         }
     }
 
-    fn show_settings_view(&mut self, ctx: &egui::Context) {
-        egui::CentralPanel::default().show(ctx, |ui| {
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                ui.heading("Settings");
-                ui.separator();
+    fn show_settings_view(&mut self, ctx: &egui::Context, palette: &FluentPalette) {
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::NONE
+                    .fill(palette.bg_surface)
+                    .inner_margin(Margin::same(20)),
+            )
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    ui.set_max_width(720.0);
+                    ui.label(
+                        RichText::new("Settings")
+                            .size(22.0)
+                            .strong()
+                            .color(palette.text_primary),
+                    );
+                    ui.add_space(12.0);
 
-                let mut changed = false;
+                    let mut changed = false;
 
-                ui.group(|ui| {
-                    ui.label(RichText::new("Capture Behavior").strong());
-                    changed |= ui
-                        .checkbox(
-                            &mut self.settings.auto_copy_to_clipboard,
-                            "Automatically copy every new capture to clipboard",
-                        )
-                        .changed();
-                    changed |= ui
-                        .checkbox(
-                            &mut self.settings.hide_editor_on_capture,
-                            "Hide editor window during capture (editor is always excluded from captures)",
-                        )
-                        .changed();
-                    changed |= ui
-                        .checkbox(
-                            &mut self.settings.show_magnifier,
-                            "Show 4× pixel magnifier loupe in capture overlay",
-                        )
-                        .changed();
-                });
-
-                ui.add_space(10.0);
-
-                ui.group(|ui| {
-                    ui.label(RichText::new("Scrolling Capture Tuning").strong());
-                    ui.horizontal(|ui| {
-                        ui.label("Scroll settle delay (ms):");
+                    // Appearance Card
+                    fluent_settings_card(ui, palette, "Appearance", |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("App theme:")
+                                    .size(13.5)
+                                    .color(palette.text_primary),
+                            );
+                            ui.add_space(8.0);
+                            for mode in ThemeMode::all() {
+                                if ui
+                                    .selectable_value(
+                                        &mut self.settings.theme_mode,
+                                        mode,
+                                        mode.label(),
+                                    )
+                                    .changed()
+                                {
+                                    changed = true;
+                                }
+                            }
+                        });
+                        ui.add_space(4.0);
                         changed |= ui
-                            .add(
-                                egui::Slider::new(&mut self.settings.scroll_step_delay_ms, 80..=500),
+                            .checkbox(
+                                &mut self.settings.use_system_accent,
+                                "Match Windows 11 accent color",
                             )
                             .changed();
                     });
-                    ui.horizontal(|ui| {
-                        ui.label("Wheel clicks per step:");
+
+                    ui.add_space(12.0);
+
+                    // Capture Behavior Card
+                    fluent_settings_card(ui, palette, "Capture Behavior", |ui| {
                         changed |= ui
-                            .add(egui::Slider::new(&mut self.settings.scroll_wheel_clicks, 1..=10))
+                            .checkbox(
+                                &mut self.settings.auto_copy_to_clipboard,
+                                "Automatically copy every new capture to clipboard",
+                            )
+                            .changed();
+                        changed |= ui
+                            .checkbox(
+                                &mut self.settings.hide_editor_on_capture,
+                                "Move editor off-screen during capture (always excluded from screenshots)",
+                            )
+                            .changed();
+                        changed |= ui
+                            .checkbox(
+                                &mut self.settings.show_magnifier,
+                                "Show 4× pixel magnifier loupe in capture overlay",
+                            )
                             .changed();
                     });
-                    ui.horizontal(|ui| {
-                        ui.label("Max frames per scroll capture:");
-                        changed |= ui
-                            .add(egui::Slider::new(&mut self.settings.scroll_max_frames, 5..=100))
-                            .changed();
+
+                    ui.add_space(12.0);
+
+                    // Scrolling Capture Card
+                    fluent_settings_card(ui, palette, "Scrolling Capture Tuning", |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label("Scroll settle delay (ms):");
+                            changed |= ui
+                                .add(egui::Slider::new(
+                                    &mut self.settings.scroll_step_delay_ms,
+                                    80..=500,
+                                ))
+                                .changed();
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Wheel clicks per step:");
+                            changed |= ui
+                                .add(egui::Slider::new(
+                                    &mut self.settings.scroll_wheel_clicks,
+                                    1..=10,
+                                ))
+                                .changed();
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Max frames per scroll capture:");
+                            changed |= ui
+                                .add(egui::Slider::new(
+                                    &mut self.settings.scroll_max_frames,
+                                    5..=100,
+                                ))
+                                .changed();
+                        });
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new("Tip: Press Esc at any time during a scrolling capture to stop early and stitch what was captured so far.")
+                                .size(12.0)
+                                .color(palette.text_secondary),
+                        );
                     });
-                    ui.label(
-                        RichText::new("Tip: Press Esc at any time during a scrolling capture to stop early and stitch what was captured so far.")
-                            .size(11.5)
-                            .color(Color32::from_rgb(156, 163, 175)),
-                    );
-                });
 
-                ui.add_space(10.0);
+                    ui.add_space(12.0);
 
-                ui.group(|ui| {
-                    ui.label(RichText::new("Global Hotkeys").strong());
-                    ui.label(format!(
-                        "• Ctrl+Shift+X (All-in-One Capture): {}",
-                        if self.hotkey_status.ctrl_shift_x_active {
-                            "Active"
-                        } else {
-                            "Unavailable (claimed by another app)"
-                        }
-                    ));
-                    ui.label(format!(
-                        "• Ctrl+Shift+L (Scrolling Capture): {}",
-                        if self.hotkey_status.ctrl_shift_scroll_active {
-                            "Active"
-                        } else {
-                            "Unavailable"
-                        }
-                    ));
-                    ui.label(format!(
-                        "• PrintScreen Key: {}",
-                        if self.hotkey_status.print_screen_active {
-                            "Active"
-                        } else {
-                            "Claimed by Windows Snipping Tool (disable in Windows Settings → Accessibility → Keyboard)"
-                        }
-                    ));
-                    changed |= ui
-                        .checkbox(
-                            &mut self.settings.use_print_screen_hotkey,
-                            "Register PrintScreen hotkey on startup",
-                        )
-                        .changed();
-                });
-
-                ui.add_space(10.0);
-
-                ui.group(|ui| {
-                    ui.label(RichText::new("Auto-Save Library Location").strong());
-                    ui.label(self.settings.library_dir.display().to_string());
-                    ui.horizontal(|ui| {
-                        if ui.button("Choose Folder…").clicked() {
-                            if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                                self.settings.library_dir = dir.clone();
-                                self.library = CaptureLibrary::open(dir);
-                                self.thumbs = ThumbnailCache::default();
-                                changed = true;
+                    // Global Hotkeys Card
+                    fluent_settings_card(ui, palette, "Global Hotkeys", |ui| {
+                        ui.label(format!(
+                            "Ctrl+Shift+X (All-in-One Capture):  {}",
+                            if self.hotkey_status.ctrl_shift_x_active {
+                                "Active"
+                            } else {
+                                "Unavailable (claimed by another app)"
                             }
-                        }
-                        if ui.button("Open in Explorer").clicked() {
-                            self.library.open_library_folder();
-                        }
+                        ));
+                        ui.label(format!(
+                            "Ctrl+Shift+L (Scrolling Capture):  {}",
+                            if self.hotkey_status.ctrl_shift_scroll_active {
+                                "Active"
+                            } else {
+                                "Unavailable"
+                            }
+                        ));
+                        ui.label(format!(
+                            "PrintScreen Key:  {}",
+                            if self.hotkey_status.print_screen_active {
+                                "Active"
+                            } else {
+                                "Claimed by Windows Snipping Tool (disable in Windows Settings → Accessibility → Keyboard)"
+                            }
+                        ));
+                        ui.add_space(4.0);
+                        changed |= ui
+                            .checkbox(
+                                &mut self.settings.use_print_screen_hotkey,
+                                "Register PrintScreen hotkey on startup",
+                            )
+                            .changed();
                     });
-                });
 
-                if changed {
-                    self.settings.save();
-                    self.set_status("Settings saved");
-                }
+                    ui.add_space(12.0);
+
+                    // Library Folder Card
+                    fluent_settings_card(ui, palette, "Auto-Save Library Location", |ui| {
+                        ui.label(
+                            RichText::new(self.settings.library_dir.display().to_string())
+                                .color(palette.text_secondary)
+                                .monospace(),
+                        );
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            if ui.button("Choose Folder…").clicked() {
+                                if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                                    self.settings.library_dir = dir.clone();
+                                    self.library = CaptureLibrary::open(dir);
+                                    self.thumbs = ThumbnailCache::default();
+                                    changed = true;
+                                }
+                            }
+                            if fluent_toolbar_button(
+                                ui,
+                                palette,
+                                Some(Icon::Folder),
+                                "Open in Explorer",
+                                true,
+                            )
+                            .clicked()
+                            {
+                                self.library.open_library_folder();
+                            }
+                        });
+                    });
+
+                    if changed {
+                        self.settings.save();
+                        self.set_status("Settings saved");
+                    }
+                });
             });
-        });
     }
 }
 
-fn apply_dark_theme(ctx: &egui::Context) {
-    let mut visuals = egui::Visuals::dark();
-    visuals.window_fill = Color32::from_rgb(24, 27, 34);
-    visuals.panel_fill = Color32::from_rgb(28, 32, 40);
-    visuals.extreme_bg_color = Color32::from_rgb(18, 20, 25);
-    visuals.selection.bg_fill = Color32::from_rgb(255, 190, 11);
-    visuals.selection.stroke = egui::Stroke::new(1.0_f32, Color32::BLACK);
-    ctx.set_visuals(visuals);
+fn fluent_settings_card(
+    ui: &mut egui::Ui,
+    palette: &FluentPalette,
+    title: &str,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) {
+    egui::Frame::NONE
+        .fill(palette.bg_card)
+        .stroke(Stroke::new(1.0_f32, palette.border_subtle))
+        .corner_radius(8.0)
+        .inner_margin(Margin::same(16))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.label(
+                RichText::new(title)
+                    .size(14.5)
+                    .strong()
+                    .color(palette.text_primary),
+            );
+            ui.add_space(8.0);
+            add_contents(ui);
+        });
+}
+
+fn apply_egui_theme_pref(ctx: &egui::Context, mode: ThemeMode) {
+    let pref = match mode {
+        ThemeMode::System => egui::ThemePreference::System,
+        ThemeMode::Light => egui::ThemePreference::Light,
+        ThemeMode::Dark => egui::ThemePreference::Dark,
+    };
+    ctx.set_theme(pref);
 }

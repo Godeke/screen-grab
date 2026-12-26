@@ -8,16 +8,26 @@ mod platform;
 mod ui;
 
 use capture::screen::enable_per_monitor_dpi_awareness;
+use platform::build_app_icon_rgba;
+use std::sync::Arc;
 use ui::ScreenGrabApp;
 
 fn main() -> eframe::Result<()> {
     enable_per_monitor_dpi_awareness();
 
+    let icon_rgba = build_app_icon_rgba(64);
+    let icon_data = egui::IconData {
+        rgba: icon_rgba,
+        width: 64,
+        height: 64,
+    };
+
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("ScreenGrab")
-            .with_inner_size([1180.0, 780.0])
-            .with_min_inner_size([760.0, 520.0]),
+            .with_icon(Arc::new(icon_data))
+            .with_inner_size([1200.0, 800.0])
+            .with_min_inner_size([780.0, 540.0]),
         ..Default::default()
     };
 

@@ -319,6 +319,28 @@ pub struct CaptureMetadata {
     pub annotations: Vec<Annotation>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ThemeMode {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl ThemeMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            ThemeMode::System => "System (Windows)",
+            ThemeMode::Light => "Light",
+            ThemeMode::Dark => "Dark",
+        }
+    }
+
+    pub fn all() -> [ThemeMode; 3] {
+        [ThemeMode::System, ThemeMode::Light, ThemeMode::Dark]
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
     pub library_dir: PathBuf,
@@ -331,6 +353,14 @@ pub struct AppSettings {
     pub scroll_wheel_clicks: i32,
     pub scroll_max_frames: usize,
     pub use_print_screen_hotkey: bool,
+    #[serde(default)]
+    pub theme_mode: ThemeMode,
+    #[serde(default = "default_true")]
+    pub use_system_accent: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for AppSettings {
@@ -349,6 +379,8 @@ impl Default for AppSettings {
             scroll_wheel_clicks: 4,
             scroll_max_frames: 45,
             use_print_screen_hotkey: true,
+            theme_mode: ThemeMode::System,
+            use_system_accent: true,
         }
     }
 }
