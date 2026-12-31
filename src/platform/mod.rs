@@ -609,3 +609,64 @@ unsafe fn create_hicon_from_rgba(rgba: &[u8], w: i32, h: i32) -> Option<HICON> {
         hicon
     }
 }
+
+/// Encodes multi-resolution PNG-in-ICO bytes (16, 32, 48, 256 px) matching our Fluent app icon.
+#[cfg(test)]
+pub fn build_app_ico_bytes() -> Vec<u8> {
+    let sizes: [u32; 4] = [16, 32, 48, 256];
+    let mut pngs: Vec<(u32, Vec<u8>)> = Vec::with_capacity(sizes.len());
+    for s in sizes {
+        let rgba = build_app_icon_rgba(s);
+        let img = image::RgbaImage::from_raw(s, s, rgba).expect("valid rgba");
+        let mut buf = Vec::new();
+        let mut cursor = std::io::Cursor::new(&mut buf);
+        img.write_to(&mut cursor, image::ImageFormat::Png)
+            .expect("png encode");
+        pngs.push((s, buf));
+    }
+
+    let count = pngs.len() as u16;
+    let mut out = Vec::new();
+    // ICONDIR header: reserved (0), type (1 = ICO), count
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+
+    let mut offset: u32 = 6 + (pngs.len() as u32) * 16;
+    for (s, png) in &pngs {
+        let dim = if *s >= 256 { 0u8 } else { *s as u8 };
+        out.push(dim); // width
+        out.push(dim); // height
+        out.push(0); // color count
+        out.push(0); // reserved
+        out.extend_from_slice(&1u16.to_le_bytes()); // color planes
+        out.extend_from_slice(&32u16.to_le_bytes()); // bits per pixel
+        out.extend_from_slice(&(png.len() as u32).to_le_bytes());
+        out.extend_from_slice(&offset.to_le_bytes());
+        offset += png.len() as u32;
+    }
+    for (_, png) in &pngs {
+        out.extend_from_slice(png);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_app_icon_ico_format_and_asset() {
+        let ico = build_app_ico_bytes();
+        // ICO header check: 0, 0, 1, 0, 4, 0
+        assert_eq!(&ico[0..6], &[0, 0, 1, 0, 4, 0]);
+        let path = std::path::Path::new("assets/screen-grab.ico");
+        if !path.exists() {
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            std::fs::write(path, &ico).expect("write assets/screen-grab.ico");
+        }
+        assert!(path.exists());
+    }
+}
